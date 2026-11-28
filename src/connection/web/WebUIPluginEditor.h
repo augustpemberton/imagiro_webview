@@ -46,14 +46,17 @@ public:
 
         }
 
-        fileChooser->launchAsync (fileChooserFlags, [this] (const juce::FileChooser& chooser) {
+        juce::Component::SafePointer<WebUIPluginEditor> safeThis(this);
+        fileChooser->launchAsync (fileChooserFlags, [safeThis] (const juce::FileChooser& chooser) {
+            auto* self = safeThis.getComponent();
+            if (self == nullptr) return;
             auto results = chooser.getResults();
             if (results.isEmpty()) return;
             auto resultsView = choc::value::createEmptyArray();
             for (const auto& r : results) {
                 resultsView.addArrayElement(r.getFullPathName().toStdString());
             }
-            browser.getWebUIConnection().eval("window.ui.juceFileOpened", {resultsView});
+            self->browser.getWebUIConnection().eval("window.ui.juceFileOpened", {resultsView});
         });
     }
 
@@ -67,10 +70,21 @@ public:
         auto b = getLocalBounds();
         browser.setBounds(b);
 
+        if (b.getWidth() < 200 || b.getHeight() < 150)
+            return;
+
+        const auto scale = getWindowsTextScaleFactor();
+        const auto unscaledW = juce::roundToInt(b.getWidth() / scale);
+        const auto unscaledH = juce::roundToInt(b.getHeight() / scale);
+
         const auto& configFile = resources->getConfigFile();
-        configFile->setValue("defaultWidth", b.getWidth());
-        configFile->setValue("defaultHeight", b.getHeight());
-        configFile->save();
+        if (configFile->getIntValue("defaultWidth") != unscaledW
+            || configFile->getIntValue("defaultHeight") != unscaledH)
+        {
+            configFile->setValue("defaultWidth", unscaledW);
+            configFile->setValue("defaultHeight", unscaledH);
+            configFile->save();
+        }
     }
 
     void paint(juce::Graphics &g) override {

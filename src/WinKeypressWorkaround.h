@@ -11,6 +11,7 @@ public:
     }
 
     ~WinKeypressWorkaround() override {
+        stopTimer();
         webView.removeKeyListener(this);
     }
 
@@ -73,7 +74,7 @@ public:
     }
 
     void timerCallback() override {
-        if (auto* window = resetWindow.load())
+        if (auto* window = resetWindow.load(); window != nullptr && IsWindow(window))
             SetFocus(window);
 
         resetWindow = nullptr;
@@ -84,7 +85,7 @@ private:
     choc::ui::WebView& webView;
     juce::Component& component;
 
-    std::atomic<HWND> resetWindow;
+    std::atomic<HWND> resetWindow { nullptr };
 
     moodycamel::ReaderWriterQueue<INPUT> eventsToSend;
 };

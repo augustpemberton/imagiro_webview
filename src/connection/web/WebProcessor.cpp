@@ -38,8 +38,19 @@ namespace imagiro {
         auto size = defaultSize;
 
         auto &configFile = juce::SharedResourcePointer<Resources>()->getConfigFile();
-        if (configFile->containsKey("defaultWidth")) size.x = configFile->getIntValue("defaultWidth");
-        if (configFile->containsKey("defaultHeight")) size.y = configFile->getIntValue("defaultHeight");
+        if (configFile->containsKey("defaultWidth") && configFile->containsKey("defaultHeight")) {
+            auto savedW = configFile->getIntValue("defaultWidth");
+            auto savedH = configFile->getIntValue("defaultHeight");
+            if (savedW >= 200 && savedH >= 150) {
+                if (isResizable() != ResizeType::NonResizable) {
+                    auto minSize = getResizeMin();
+                    auto maxSize = getResizeMax();
+                    savedW = juce::jlimit(minSize.x, maxSize.x, savedW);
+                    savedH = juce::jlimit(minSize.y, maxSize.y, savedH);
+                }
+                size = { savedW, savedH };
+            }
+        }
 
         size *= e->getWindowsTextScaleFactor();
 
