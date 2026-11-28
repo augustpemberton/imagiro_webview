@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <choc/gui/choc_WebView.h>
 #include <juce_core/juce_core.h>
 #include <juce_audio_processors/juce_audio_processors.h>
@@ -20,12 +21,13 @@ namespace imagiro {
         void removeListener(Listener* l);
 
         explicit WebUIConnection(AssetServer& server);
-        ~WebUIConnection() override = default;
+        ~WebUIConnection() override;
 
         std::shared_ptr<choc::ui::WebView> getWebView(WebUIPluginEditor* editor);
         std::shared_ptr<choc::ui::WebView> createWebView();
 
         static void bindEditorSpecificFunctions(choc::ui::WebView& view, WebUIPluginEditor* editor);
+        static void unbindEditorSpecificFunctions(choc::ui::WebView& view);
 
         void evalFunction(const std::string &functionName, const std::vector<choc::value::Value> &args = {}) override;
         void bindFunction(const std::string &functionName, CallbackFn&& callback) override;
@@ -47,7 +49,7 @@ namespace imagiro {
         void evaluateJavascript(const std::string& js);
 
         juce::ListenerList<Listener> listeners;
-        std::shared_ptr<choc::ui::WebView> preparedWebview;
+        std::shared_ptr<std::atomic<bool>> alive { std::make_shared<std::atomic<bool>>(true) };
         juce::Array<choc::ui::WebView*, juce::CriticalSection> activeWebViews;
         std::vector<std::pair<std::string, choc::ui::WebView::CallbackFn>> fnsToBind;
         std::optional<std::string> htmlToSet;

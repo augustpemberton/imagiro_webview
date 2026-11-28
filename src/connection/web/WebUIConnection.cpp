@@ -8,6 +8,12 @@ namespace imagiro {
         startTimerHz(60);
     }
 
+    WebUIConnection::~WebUIConnection() {
+        alive->store(false, std::memory_order_release);
+        stopTimer();
+        activeWebViews.clear();
+    }
+
     void WebUIConnection::addListener(Listener* l) {
         listeners.add(l);
     }
@@ -17,26 +23,9 @@ namespace imagiro {
     }
 
     std::shared_ptr<choc::ui::WebView> WebUIConnection::getWebView(WebUIPluginEditor* editor) {
-        if (!preparedWebview) {
-            preparedWebview = createWebView();
-            setupWebview(*preparedWebview);
-        }
-
-        auto activeView = std::move(preparedWebview);
+        auto activeView = createWebView();
+        setupWebview(*activeView);
         bindEditorSpecificFunctions(*activeView, editor);
-
-        try {
-            preparedWebview = createWebView();
-            setupWebview(*preparedWebview);
-        } catch (const std::exception& e) {
-            resources->getErrorLogger().logMessage("prepared webview creation failed");
-            resources->getErrorLogger().logMessage(e.what());
-            preparedWebview.reset();
-        } catch (...) {
-            resources->getErrorLogger().logMessage("prepared webview creation failed");
-            preparedWebview.reset();
-        }
-
         return activeView;
     }
 
@@ -48,22 +37,34 @@ namespace imagiro {
 #endif
 
         try {
-            auto view = std::make_shared<choc::ui::WebView>(
-                    choc::ui::WebView::Options{
-                            debugMode, true, true, "",
-                            [&](auto& path) {
-                                std::optional<choc::ui::WebView::Options::Resource> r2 {};
-                                auto r = server.getResource(path);
-                                if (r) {
-                                    r2 = choc::ui::WebView::Options::Resource();
-                                    r2->data = r->data;
-                                    r2->mimeType = r->mimeType;
-                                }
+            choc::ui::WebView::Options opts;
+            opts.enableDebugMode = debugMode;
+            opts.enableDebugInspector = true;
+            opts.acceptsFirstMouseClick = true;
 
-                                return r2;
-                            }
-                    }
-            );
+            auto webViewDataDir = Resources::getDataFolder().getChildFile("WebView2");
+            if (!webViewDataDir.exists())
+                webViewDataDir.createDirectory();
+            opts.userDataFolder = webViewDataDir.getFullPathName().toStdString();
+
+            auto aliveFlag = alive;
+            auto* serverPtr = &server;
+            opts.fetchResource = [aliveFlag, serverPtr](auto& path) {
+                std::optional<choc::ui::WebView::Options::Resource> r2 {};
+                if (!aliveFlag->load(std::memory_order_acquire))
+                    return r2;
+
+                auto r = serverPtr->getResource(path);
+                if (r) {
+                    r2 = choc::ui::WebView::Options::Resource();
+                    r2->data = r->data;
+                    r2->mimeType = r->mimeType;
+                }
+
+                return r2;
+            };
+
+            auto view = std::make_shared<choc::ui::WebView>(opts);
 
             if (!view || !view->loadedOK()) {
                 throw std::runtime_error("Failed to load WebView");
@@ -78,31 +79,45 @@ namespace imagiro {
     }
 
     void WebUIConnection::bindEditorSpecificFunctions(choc::ui::WebView& view, WebUIPluginEditor* editor) {
+        juce::Component::SafePointer<WebUIPluginEditor> safeEditor(editor);
+
         view.bind("juce_getWindowSize",
-                  wrapFn([editor](const choc::value::ValueView &args) -> choc::value::Value {
+                  wrapFn([safeEditor](const choc::value::ValueView &args) -> choc::value::Value {
                       auto dims = choc::value::createObject("WindowSize");
-                      dims.setMember("width", editor->getWidth());
-                      dims.setMember("height", editor->getHeight());
+                      if (auto* e = safeEditor.getComponent()) {
+                          dims.setMember("width", e->getWidth());
+                          dims.setMember("height", e->getHeight());
+                      }
                       return dims;
                   })
         );
         view.bind("juce_setWindowSize",
-                  wrapFn([editor](const choc::value::ValueView &args) -> choc::value::Value {
-                      auto x = args[0].getWithDefault(500);
-                      auto y = args[1].getWithDefault(400);
-                      editor->setSizeScaled(x, y);
+                  wrapFn([safeEditor](const choc::value::ValueView &args) -> choc::value::Value {
+                      if (auto* e = safeEditor.getComponent()) {
+                          auto x = args[0].getWithDefault(500);
+                          auto y = args[1].getWithDefault(400);
+                          e->setSizeScaled(x, y);
+                      }
                       return {};
                   })
         );
         view.bind("juce_getWindowScreenPosition",
-            wrapFn([editor](const choc::value::ValueView &args) -> choc::value::Value {
+            wrapFn([safeEditor](const choc::value::ValueView &args) -> choc::value::Value {
                 auto dims = choc::value::createObject("WindowScreenPosition");
-                auto const screenPos = editor->getScreenPosition();
-                dims.setMember("x", screenPos.x);
-                dims.setMember("y", screenPos.y);
+                if (auto* e = safeEditor.getComponent()) {
+                    auto const screenPos = e->getScreenPosition();
+                    dims.setMember("x", screenPos.x);
+                    dims.setMember("y", screenPos.y);
+                }
                 return dims;
             })
         );
+    }
+
+    void WebUIConnection::unbindEditorSpecificFunctions(choc::ui::WebView& view) {
+        view.unbind("juce_getWindowSize");
+        view.unbind("juce_setWindowSize");
+        view.unbind("juce_getWindowScreenPosition");
     }
 
     void WebUIConnection::navigate(const std::string &url) {
