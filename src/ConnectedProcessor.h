@@ -42,6 +42,10 @@ namespace imagiro {
             attachments.push_back(&attachment);
         }
 
+        void shutdownAttachments() {
+            attachments.clear();
+        }
+
         void afterProcess() override {
             for (auto attachment : attachments) {
                 attachment->processCallback();

@@ -29,6 +29,26 @@ public:
         reloadAndNotify();
     }
 
+    const std::string& getActivePresetPath() const { return lastLoadedPresetPath; }
+
+    void setActivePresetPath(const std::string& relpath) {
+        lastLoadedPresetPath = relpath;
+        if (relpath.empty()) {
+            lastLoadedPreset.reset();
+        } else {
+            auto presetFile = resources->getPresetsFolder().getChildFile(relpath);
+            if (presetFile.exists()) {
+                lastLoadedPreset = Preset::loadFromFile(presetFile.getFullPathName().toStdString());
+            } else {
+                // Keep path even if file isn't on disk, with a minimal metadata stub
+                PresetMetadata meta;
+                meta.name = presetFile.getFileNameWithoutExtension().toStdString();
+                lastLoadedPreset = Preset(std::move(meta));
+            }
+        }
+        connection.eval("window.ui.presetChanged");
+    }
+
     void addBindings() override {
         connection.bind(
                 "juce_getActivePreset",
@@ -41,7 +61,7 @@ public:
         connection.bind(
                 "juce_getAvailablePresets",
                 [&](const choc::value::ValueView &args) -> choc::value::Value {
-                    auto reloadCache = args[0].getWithDefault(false);
+                    auto reloadCache = args.size() > 0 && args[0].getWithDefault(false);
                     if (reloadCache || presetsCache.empty()) {
                         reloadPresets();
                     }
@@ -61,6 +81,7 @@ public:
         connection.bind(
                 "juce_createPreset",
                 [&](const choc::value::ValueView &args) -> choc::value::Value {
+                    if (args.size() < 3) return choc::value::Value(false);
                     auto name = std::string(args[0].toString());
                     auto description = std::string(args[1].toString());
                     auto category = std::string(args[2].toString());
@@ -71,14 +92,23 @@ public:
 
                     auto preset = processor.savePreset(metadata);
 
+                    auto safeName = sanitizeFilename(name);
+                    auto safeCategory = category.empty() ? std::string() : sanitizeFilename(category);
+
                     // Create category folder if needed
-                    auto categoryFolder = resources->getPresetsFolder().getChildFile(category);
+                    auto categoryFolder = safeCategory.empty()
+                        ? resources->getPresetsFolder()
+                        : resources->getPresetsFolder().getChildFile(safeCategory);
                     if (!categoryFolder.exists()) {
-                        categoryFolder.createDirectory();
+                        if (!categoryFolder.createDirectory()) {
+                            return choc::value::Value(false);
+                        }
                     }
 
-                    auto presetFile = categoryFolder.getChildFile(name + ".json");
-                    preset.saveToFile(presetFile.getFullPathName().toStdString());
+                    auto presetFile = categoryFolder.getChildFile(safeName + ".json");
+                    if (!preset.saveToFile(presetFile.getFullPathName().toStdString())) {
+                        return choc::value::Value(false);
+                    }
 
                     // Load the newly created preset
                     lastLoadedPreset = preset;
@@ -86,7 +116,7 @@ public:
 
                     reloadAndNotify();
                     connection.eval("window.ui.presetChanged");
-                    return {};
+                    return choc::value::Value(true);
                 }
         );
 
@@ -104,107 +134,135 @@ public:
                     metadata.name = name.toStdString();
                     auto preset = processor.savePreset(metadata);
 
-                    return presetToUIState(preset, "");
+                    return choc::json::parse(preset.toJson().dump());
                 }
         );
 
         connection.bind(
                 "juce_loadPresetFromString",
                 [&](const choc::value::ValueView &args) -> choc::value::Value {
-                    auto jsonString = std::string(choc::json::toString(args[0]));
-                    auto j = nlohmann::json::parse(jsonString);
-                    auto preset = Preset::fromJson(j);
-                    if (preset) {
+                    try {
+                        if (args.size() < 1) return choc::value::Value(false);
+                        auto jsonString = args[0].isString()
+                            ? std::string(args[0].getString())
+                            : std::string(choc::json::toString(args[0]));
+                        auto j = nlohmann::json::parse(jsonString);
+                        auto preset = Preset::fromJson(j);
+                        if (!preset) return choc::value::Value(false);
+
+                        const auto& state = preset->state();
+                        const bool hasValidState = state.is_object() && !state.empty()
+                            && ((state.contains("params") && state["params"].is_object() && !state["params"].empty())
+                                || (state.contains("samplerData") && state["samplerData"].is_object() && !state["samplerData"].empty()));
+                        if (!hasValidState) return choc::value::Value(false);
+
                         processor.loadPreset(*preset);
                         lastLoadedPreset = *preset;
                         lastLoadedPresetPath = "";
                         connection.eval("window.ui.presetChanged");
+                        return choc::value::Value(true);
+                    } catch (...) {
+                        return choc::value::Value(false);
                     }
-                    return {};
                 }
         );
 
         connection.bind(
                 "juce_savePresetFromJSON",
                 [&](const choc::value::ValueView &args) -> choc::value::Value {
+                    if (args.size() < 2) return choc::value::Value(false);
                     auto category = std::string(args[0].toString());
                     auto presetJsonValue = args[1];
 
-                    // Convert choc value to JSON string and parse
-                    auto jsonString = std::string(choc::json::toString(presetJsonValue));
-                    auto j = nlohmann::json::parse(jsonString);
+                    nlohmann::json j;
+                    try {
+                        // Convert choc value to JSON string and parse
+                        auto jsonString = std::string(choc::json::toString(presetJsonValue));
+                        j = nlohmann::json::parse(jsonString);
+                    } catch (...) {
+                        return choc::value::Value(false);
+                    }
 
                     // Parse preset from JSON
                     auto preset = Preset::fromJson(j);
                     if (!preset) {
-                        throw std::runtime_error("Failed to parse preset JSON");
+                        return choc::value::Value(false);
                     }
 
+                    auto safeCategory = category.empty() ? std::string() : sanitizeFilename(category);
+                    auto safeName = sanitizeFilename(preset->metadata().name);
+
                     // Create category folder if needed
-                    auto categoryFolder = resources->getPresetsFolder().getChildFile(category);
+                    auto categoryFolder = safeCategory.empty()
+                        ? resources->getPresetsFolder()
+                        : resources->getPresetsFolder().getChildFile(safeCategory);
                     if (!categoryFolder.exists()) {
                         if (!categoryFolder.createDirectory()) {
-                            throw std::runtime_error("Failed to create category folder: " + category);
+                            return choc::value::Value(false);
                         }
                     }
 
                     // Save preset to file
-                    auto presetFile = categoryFolder.getChildFile(preset->metadata().name + ".json");
+                    auto presetFile = categoryFolder.getChildFile(safeName + ".json");
                     if (!preset->saveToFile(presetFile.getFullPathName().toStdString())) {
-                        throw std::runtime_error("Failed to save preset file: " + preset->metadata().name);
+                        return choc::value::Value(false);
                     }
 
                     reloadAndNotify();
-                    return {};
+                    return choc::value::Value(true);
                 }
         );
 
         connection.bind(
                 "juce_deletePreset",
                 [&](const choc::value::ValueView &args) -> choc::value::Value {
+                    if (args.size() < 1) return choc::value::Value(false);
                     auto relpath = args[0].toString();
-                    auto presetFile = resources->getPresetsFolder().getChildFile(relpath);
-                    if (!presetFile.exists()) return {};
+                    auto presetsFolder = resources->getPresetsFolder();
+                    auto presetFile = presetsFolder.getChildFile(relpath);
+                    if (!presetFile.isAChildOf(presetsFolder) || !presetFile.exists()) return choc::value::Value(false);
 
-                    presetFile.deleteFile();
-                    reloadPresets();
-                    return {};
+                    const bool deleted = presetFile.deleteFile();
+                    if (deleted) reloadPresets();
+                    return choc::value::Value(deleted);
                 }
         );
 
         connection.bind(
                 "juce_favoritePreset",
                 [&](const choc::value::ValueView &args) -> choc::value::Value {
+                    if (args.size() < 1) return {};
                     auto relpath = std::string(args[0].toString());
-                    auto shouldFavorite = args[1].getWithDefault(true);
+                    auto shouldFavorite = args.size() >= 2 ? args[1].getWithDefault(true) : true;
 
                     // Store favorite status in config
-                    auto& configFile = resources->getConfigFile();
-                    auto favoritesKey = "favorites";
-                    auto favorites = configFile->getValue(favoritesKey, "").toStdString();
+                    resources->withConfigFile([&](juce::PropertiesFile& configFile) {
+                        auto favoritesKey = "favorites";
+                        auto favorites = configFile.getValue(favoritesKey, "").toStdString();
 
-                    std::set<std::string> favoriteSet;
-                    if (!favorites.empty()) {
-                        std::stringstream ss(favorites);
-                        std::string item;
-                        while (std::getline(ss, item, '|')) {
-                            favoriteSet.insert(item);
+                        std::set<std::string> favoriteSet;
+                        if (!favorites.empty()) {
+                            std::stringstream ss(favorites);
+                            std::string item;
+                            while (std::getline(ss, item, '|')) {
+                                favoriteSet.insert(item);
+                            }
                         }
-                    }
 
-                    if (shouldFavorite) {
-                        favoriteSet.insert(relpath);
-                    } else {
-                        favoriteSet.erase(relpath);
-                    }
+                        if (shouldFavorite) {
+                            favoriteSet.insert(relpath);
+                        } else {
+                            favoriteSet.erase(relpath);
+                        }
 
-                    std::string newFavorites;
-                    for (const auto& f : favoriteSet) {
-                        if (!newFavorites.empty()) newFavorites += "|";
-                        newFavorites += f;
-                    }
-                    configFile->setValue(favoritesKey, juce::String(newFavorites));
-                    configFile->save();
+                        std::string newFavorites;
+                        for (const auto& f : favoriteSet) {
+                            if (!newFavorites.empty()) newFavorites += "|";
+                            newFavorites += f;
+                        }
+                        configFile.setValue(favoritesKey, juce::String(newFavorites));
+                        configFile.save();
+                    });
 
                     reloadPresets();
                     return {};
@@ -214,18 +272,19 @@ public:
         connection.bind(
                 "juce_loadPreset",
                 [&](const choc::value::ValueView &args) -> choc::value::Value {
+                    if (args.size() < 1) return choc::value::Value(false);
                     auto relpath = std::string(args[0].toString());
                     auto presetFile = resources->getPresetsFolder().getChildFile(relpath);
-                    if (!presetFile.exists()) return {};
+                    if (!presetFile.exists()) return choc::value::Value(false);
 
                     auto preset = Preset::loadFromFile(presetFile.getFullPathName().toStdString());
-                    if (!preset) return {};
+                    if (!preset) return choc::value::Value(false);
 
                     processor.loadPreset(*preset);
                     lastLoadedPreset = *preset;
                     lastLoadedPresetPath = relpath;
                     connection.eval("window.ui.presetChanged");
-                    return {};
+                    return choc::value::Value(true);
                 }
         );
 
@@ -303,13 +362,15 @@ public:
         connection.bind(
                 "juce_setDefaultPreset",
                 [&](const choc::value::ValueView &args) -> choc::value::Value {
+                    if (args.size() < 1) return {};
                     auto relpath = args[0].toString();
                     auto presetFile = resources->getPresetsFolder().getChildFile(relpath);
                     if (!presetFile.exists()) return {};
 
-                    auto& configFile = resources->getConfigFile();
-                    configFile->setValue("defaultPresetPath", presetFile.getFullPathName());
-                    configFile->save();
+                    resources->withConfigFile([&](juce::PropertiesFile& configFile) {
+                        configFile.setValue("defaultPresetPath", presetFile.getFullPathName());
+                        configFile.save();
+                    });
 
                     return {};
                 });
@@ -317,16 +378,20 @@ public:
         connection.bind(
                 "juce_clearDefaultPreset",
                 [&](const choc::value::ValueView &args) -> choc::value::Value {
-                    auto& configFile = resources->getConfigFile();
-                    configFile->removeValue("defaultPresetPath");
-                    configFile->save();
+                    resources->withConfigFile([](juce::PropertiesFile& configFile) {
+                        configFile.removeValue("defaultPresetPath");
+                        configFile.save();
+                    });
                     return {};
                 });
 
         connection.bind(
                 "juce_getDefaultPreset",
                 [&](const choc::value::ValueView &args) -> choc::value::Value {
-                    auto path = resources->getConfigFile()->getValue("defaultPresetPath", "").toStdString();
+                    auto path = resources->withConfigFile([](juce::PropertiesFile& configFile) {
+                        return configFile.getValue("defaultPresetPath", "");
+                    });
+                    if (path.isEmpty() || !juce::File::isAbsolutePath(path)) return choc::value::Value {""};
                     auto file = juce::File(path);
                     if (!file.exists()) return choc::value::Value {""};
 
@@ -336,6 +401,7 @@ public:
 
         connection.bind("juce_revealPreset",
                 [&](const choc::value::ValueView& args) -> choc::value::Value {
+                    if (args.size() < 1) return {};
                     auto relpath = args[0].toString();
                     auto presetFile = resources->getPresetsFolder().getChildFile(relpath);
                     if (!presetFile.exists()) return {};
@@ -345,6 +411,23 @@ public:
     }
 
 private:
+    static std::string sanitizeFilename(const std::string& input) {
+        std::string out;
+        out.reserve(input.size());
+        for (char c : input) {
+            if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?'
+                || c == '"' || c == '<' || c == '>' || c == '|') {
+                out.push_back('_');
+            } else {
+                out.push_back(c);
+            }
+        }
+        while (!out.empty() && (out.front() == ' ' || out.front() == '.')) out.erase(out.begin());
+        while (!out.empty() && (out.back() == ' ' || out.back() == '.')) out.pop_back();
+        if (out.empty()) out = "Untitled";
+        return out;
+    }
+
     Processor& processor;
     juce::SharedResourcePointer<Resources> resources;
     FileSystemWatcher watcher;
@@ -358,7 +441,9 @@ private:
 
     std::set<std::string> getFavorites() {
         std::set<std::string> favoriteSet;
-        auto favorites = resources->getConfigFile()->getValue("favorites", "").toStdString();
+        auto favorites = resources->withConfigFile([](juce::PropertiesFile& configFile) {
+            return configFile.getValue("favorites", "").toStdString();
+        });
         if (!favorites.empty()) {
             std::stringstream ss(favorites);
             std::string item;
